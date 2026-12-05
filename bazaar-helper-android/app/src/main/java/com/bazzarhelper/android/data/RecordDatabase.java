@@ -23,7 +23,7 @@ public final class RecordDatabase extends SQLiteOpenHelper {
         context,
         new File(context.getNoBackupFilesDir(), name + ".sqlite").getAbsolutePath(),
         null,
-        5);
+        6);
     directory = context.getNoBackupFilesDir();
     cipher = new CredentialCipher(alias);
     setWriteAheadLoggingEnabled(true);
@@ -31,6 +31,7 @@ public final class RecordDatabase extends SQLiteOpenHelper {
 
   @Override
   public void onCreate(SQLiteDatabase db) {
+    createUseTimelines(db);
     db.execSQL("CREATE TABLE kv(k TEXT PRIMARY KEY,v TEXT NOT NULL)");
     db.execSQL("CREATE TABLE sessions(stamp TEXT PRIMARY KEY,owner TEXT NOT NULL)");
     db.execSQL(
@@ -71,11 +72,19 @@ public final class RecordDatabase extends SQLiteOpenHelper {
       db.execSQL("ALTER TABLE run_facts ADD COLUMN owner TEXT");
       oldVersion = 4;
     }
-    if (oldVersion == 4 && newVersion == 5) {
+    if (oldVersion == 4 && newVersion >= 5) {
       db.execSQL("ALTER TABLE run_facts ADD COLUMN season_rank TEXT");
+      oldVersion = 5;
+    }
+    if (oldVersion == 5 && newVersion == 6) {
+      createUseTimelines(db);
       return;
     }
     throw new IllegalStateException("Unsupported database migration");
+  }
+
+  private static void createUseTimelines(SQLiteDatabase db) {
+    db.execSQL("CREATE TABLE battle_use_timelines(owner TEXT NOT NULL,id TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(owner,id))");
   }
 
   public interface Transaction<T> {

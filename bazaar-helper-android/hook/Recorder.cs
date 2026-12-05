@@ -409,6 +409,9 @@ internal static class Recorder
             Log.LogWarning("Combat metrics partial: " + error.GetType().Name);
         }
         var complete = metricsComplete && cards.Any(c => c.side == "player" && c.zone == "items") && cards.Any(c => c.side == "opponent" && c.zone == "items");
+        BazaarAssistant.Recorder.BattleUseTimeline? useTimeline = null;
+        try { useTimeline = UseTimelineCapture.Capture(message, cards); }
+        catch (Exception error) { Log.LogWarning("Use timeline unavailable: " + error.GetType().Name); }
         NativeBridge.Capture(stamp, new
         {
             runId = o.Run,
@@ -430,6 +433,7 @@ internal static class Recorder
                     durationMs = Math.Max(0, message.Data.Frames.Count - 1) * 50,
                     captureStatus = complete ? "complete" : "partial"
                 },
+                useTimeline,
                 cards,
                 metrics
             }
