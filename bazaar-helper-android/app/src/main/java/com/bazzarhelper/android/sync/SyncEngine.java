@@ -20,14 +20,27 @@ public final class SyncEngine {
 
   public final RecordDatabase db;
   private final Transport api;
+  private final String collectorVersion;
 
   public SyncEngine(Context c) {
-    this(new RecordDatabase(c), new HttpApi());
+    this(new RecordDatabase(c), new HttpApi(), packageVersion(c));
   }
 
   public SyncEngine(RecordDatabase db, Transport api) {
+    this(db, api, null);
+  }
+
+  private SyncEngine(RecordDatabase db, Transport api, String collectorVersion) {
     this.db = db;
     this.api = api;
+    this.collectorVersion = collectorVersion;
+  }
+
+  private static String packageVersion(Context context) {
+    try { return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName; }
+    catch (android.content.pm.PackageManager.NameNotFoundException error) {
+      throw new IllegalStateException("Cannot read collector package version", error);
+    }
   }
 
   public JSONObject login() throws Exception {
@@ -273,8 +286,13 @@ public final class SyncEngine {
                             10000,
                             "side sourceInstanceId sourceKind metric value unit eventCount"
                                 + " coverage")));
+    if (collectorVersion != null) clean.getJSONObject("detail").getJSONObject("battle").put("collector",
+        new JSONObject().put("platform", "android").put("version", collectorVersion));
     for (String k : new String[] {"gameDataEtag", "dataVersion", "dataVersionSource"})
       if (envelope.has(k)) clean.put(k, envelope.get(k));
+    JSONObject capturedTimeline = detail.optJSONObject("useTimeline");
+    JSONObject timeline = capturedTimeline == null ? null : select(capturedTimeline, "schemaVersion frameMs durationMs");
+    if (timeline != null) timeline.put("sources", cleanTimelineSources(capturedTimeline.optJSONArray("sources")));
     db.transaction(
         () -> {
           String owner = stamp.isEmpty() ? "" : db.owner(stamp);
@@ -290,6 +308,9 @@ public final class SyncEngine {
                   "INSERT OR REPLACE INTO battles(owner,id,run_id,recorded,payload)"
                       + " VALUES(?,?,?,?,?)",
                   new Object[] {owner, id, run, battle.getString("recordedAt"), clean.toString()});
+          if (timeline != null) db.getWritableDatabase().execSQL(
+              "INSERT OR REPLACE INTO battle_use_timelines(owner,id,run_id,payload) VALUES(?,?,?,?)",
+              new Object[] {owner, id, run, timeline.toString()});
           return null;
         });
   }
@@ -346,6 +367,7 @@ public final class SyncEngine {
                 "battle",
                 b.getJSONObject("detail").getJSONObject("battle").getString("battleId"),
                 b);
+            uploadUseTimeline(s, run, b.getJSONObject("detail").getJSONObject("battle").getString("battleId"));
           }
         }
         db.put("syncStatus", "同步完成 · " + Instant.now().toString());
@@ -503,6 +525,30 @@ public final class SyncEngine {
     return r;
   }
 
+  private void uploadUseTimeline(JSONObject s, String run, String id) throws Exception {
+    String owner = s.getString("owner");
+    JSONObject timeline;
+    try (Cursor cursor = db.getReadableDatabase().rawQuery(
+        "SELECT payload FROM battle_use_timelines WHERE owner=? AND id=?", new String[] {owner, id})) {
+      if (!cursor.moveToFirst()) return;
+      timeline = new JSONObject(cursor.getString(0));
+    }
+    JSONObject entry = new JSONObject().put("runId", run).put("battleId", id).put("timeline", timeline);
+    String fingerprint = digest(entry);
+    if (fingerprint.equals(db.receipt(owner, "use-timeline", id))) return;
+    JSONObject body = new JSONObject().put("battles", new JSONArray().put(entry));
+    if (body.toString().getBytes(StandardCharsets.UTF_8).length > 512 * 1024) throw new IOException("使用时间线过大");
+    if (!db.isCurrent(s)) return;
+    JSONObject receipt = api.request("POST", "/device/battle-use-timelines", s.getString("token"), body);
+    if (receipt.optInt("acceptedTimelines", -1) != 1) throw new IOException("使用时间线回执不完整");
+    db.transaction(() -> {
+      if (db.isCurrent(s)) db.getWritableDatabase().execSQL(
+          "INSERT OR REPLACE INTO receipts(owner,kind,id,fingerprint) VALUES(?,?,?,?)",
+          new Object[] {owner, "use-timeline", id, fingerprint});
+      return null;
+    });
+  }
+
   private void upload(JSONObject s, String kind, String id, JSONObject value) throws Exception {
     String owner = s.getString("owner"), fingerprint = digest(value);
     if (fingerprint.equals(db.receipt(owner, kind, id))) return;
@@ -532,6 +578,28 @@ public final class SyncEngine {
     JSONObject v = new JSONObject();
     for (String key : keys.split(" ")) if (source.has(key)) v.put(key, source.get(key));
     return v;
+  }
+
+  private static JSONArray cleanTimelineSources(JSONArray a) throws JSONException {
+    JSONArray out = new JSONArray();
+    if (a == null) return out;
+    for (int i = 0; i < Math.min(a.length(), 100); i++) {
+      JSONObject raw = a.getJSONObject(i);
+      JSONObject item = select(raw, "side sourceInstanceId totalUses coverage useFrames");
+      JSONArray rawEffects = raw.optJSONArray("effects");
+      if (rawEffects != null && rawEffects.length() > 0) {
+        JSONArray effects = new JSONArray();
+        for (int j = 0; j < Math.min(rawEffects.length(), 12); j++) {
+          JSONObject rawEff = rawEffects.getJSONObject(j);
+          JSONObject eff = select(rawEff, "metric total coverage");
+          eff.put("hits", cleanArray(rawEff.optJSONArray("hits"), 2000, "frame value crit"));
+          effects.put(eff);
+        }
+        item.put("effects", effects);
+      }
+      out.put(item);
+    }
+    return out;
   }
 
   private static JSONArray cleanArray(JSONArray a, int limit, String keys) throws JSONException {

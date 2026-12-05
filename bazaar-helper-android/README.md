@@ -181,3 +181,12 @@ python3 tools/check-apk.py build/BazaarHelper-0.1.11.apk
 采集器同时识别 `EndRunDefeat` / `EndRunVictory` 与 `GameSimEventRunCompleted`，优先使用本次消息的威望，避免 Receive 前置 Hook 读到结算前缓存。明确结束且存在游戏累计胜负/天数时，同步 `gameProgress.settled=true`；缺少结束证据的旧数据保留原推断路径。迟到的进度更新不能覆盖本地已结算快照。导出日志新增结算保存/拒绝记录，不含账号凭据。
 
 新增 `TEST_RUNNER=RunCompletionTests python3 tools/test-device.py`，在独立 SQLite 库和模拟 HTTP 下验证结算重传、正值/零威望、迟到更新、重启回执及缺失累计值。实战 IL2CPP 结算仍需真机验收；普通诊断 zip 不包含逐局数据库，不能据此回填具体旧战绩。
+
+
+## 物品使用时间线（待真机验收）
+
+Hook 从使用触发能力的执行上下文提取 50ms 帧号，同一能力多目标去重，与原生 `UseCount` 校验后才标为完整；候选时间点有冲突或数量不齐则保存 `partial`，保留总次数。`BattleUseTimeline.cs` 与桌面 recorder 的同名文件共用格式和去重规则，维护时同步修改。
+
+SQLite v6 新增 `battle_use_timelines`，按结算账号与战斗 ID 保存，和战绩采集同一事务写入。普通战绩回执成功后，独立上报 `/device/battle-use-timelines`；时间线使用独立的 `use-timeline` 内容指纹回执，失败可重试。后端需创建 `ba_battle_use_timelines` 并启用 `USE_TIMELINES_ENABLED=1`。本轮升级至 `0.1.17` 用于内测打包（不打公开 Release tag，不更新官网与检查更新接口）。
+
+每场 PvP 在 `SyncEngine.capture` 入库时记录应用包版本 `collector: {platform: "android", version}`，旧战绩重传保持原记录、不按当前应用版本补写。小程序按该场采集版本与后台最新正式版本比较，安装后产生的新战绩随正常同步即可携带此字段。
