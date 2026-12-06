@@ -83,14 +83,19 @@ internal static class UseTimelineCapture
         foreach (var card in cards.Where(card => card.zone == "items")) {
             if (!message.Data.CardStats.TryGetValue(card.instanceId, out var stats) || !stats.TryGetValue(ECardStats.UseCount, out var uses)) continue;
             var source = new BattleUseSource { side = card.side, sourceInstanceId = card.instanceId, totalUses = uses };
-            var fired = new List<string>();
+            var fired = new List<FiredAbility>();
             var live = Data.GetCard(card.instanceId);
             if (live != null) {
                 var abilities = live.GetActiveAbilities().GetEnumerator();
                 var cursor = abilities.Cast<Il2CppSystem.Collections.IEnumerator>();
                 while (cursor.MoveNext()) {
                     var ability = abilities.Current;
-                    if (ability.Trigger.GetIl2CppType().Name == "TTriggerOnCardFired") fired.Add(ability.Id);
+                    if (ability.Trigger.GetIl2CppType().Name == "TTriggerOnCardFired") {
+                        fired.Add(new FiredAbility {
+                            EffectId = ability.Id ?? string.Empty,
+                            Priority = ability.Priority.ToString(),
+                        });
+                    }
                 }
             }
             BattleUseTimelineBuilder.Fill(source, fired, evidence);

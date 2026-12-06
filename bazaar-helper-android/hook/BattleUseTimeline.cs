@@ -46,6 +46,12 @@ public sealed class ItemUseEvidence
     public int Frame { get; set; }
 }
 
+public sealed class FiredAbility
+{
+    public string EffectId { get; set; } = string.Empty;
+    public string Priority { get; set; } = string.Empty;
+}
+
 public sealed class FrameEffectAction
 {
     public string ActionType { get; set; } = string.Empty;
@@ -74,28 +80,83 @@ public sealed class FrameEffectSnapshot
 
 public static class BattleUseTimelineBuilder
 {
+    private const int MaxPriorityLagFrames = 6;
     private static readonly string[] EffectOrder = { "damage", "shield", "burn", "poison", "healing", "regen" };
+
+    // Backward-compatible overload when ability priorities are unavailable (all treated as same unknown priority).
+    public static void Fill(BattleUseSource source, IEnumerable<string> firedEffectIds, IEnumerable<ItemUseEvidence> evidence)
+    {
+        Fill(source, firedEffectIds.Select(id => new FiredAbility { EffectId = id }), evidence);
+    }
 
     // A fired ability may hit several targets, or coexist with other fired abilities. Each
     // execution context counts once per ability. Only mutually consistent anchors that match
     // the game's authoritative UseCount can produce a complete timeline.
-    public static void Fill(BattleUseSource source, IEnumerable<string> firedEffectIds, IEnumerable<ItemUseEvidence> evidence)
+    // Abilities with different native EEffectPriority values execute in strict priority order
+    // (Immediate > Highest > High > Medium > Low > Lowest) with a small per-priority frame lag:
+    // same-priority anchors must match frame-for-frame, while lower-priority anchors must align
+    // monotonically within MaxPriorityLagFrames of the highest-priority anchor.
+    public static void Fill(BattleUseSource source, IEnumerable<FiredAbility> firedAbilities, IEnumerable<ItemUseEvidence> evidence)
     {
-        var ids = new HashSet<string>(firedEffectIds, StringComparer.Ordinal);
-        var candidates = evidence.Where(item => item.SourceId == source.sourceInstanceId
-                && ids.Contains(item.EffectId) && !string.IsNullOrEmpty(item.ContextId))
-            .GroupBy(item => item.EffectId)
-            .Select(group => group.GroupBy(item => item.ContextId)
-                .Select(context => context.Min(item => item.Frame)).OrderBy(frame => frame).ToArray())
-            .Where(frames => frames.Length == source.totalUses).ToList();
+        var priorityByEffect = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var ability in firedAbilities) {
+            if (string.IsNullOrEmpty(ability.EffectId)) continue;
+            var rank = PriorityRank(ability.Priority);
+            if (!priorityByEffect.TryGetValue(ability.EffectId, out var existing) || rank > existing) {
+                priorityByEffect[ability.EffectId] = rank;
+            }
+        }
         if (source.totalUses == 0) {
-            source.coverage = evidence.Any(item => item.SourceId == source.sourceInstanceId && ids.Contains(item.EffectId)) ? "partial" : "exact";
+            source.coverage = evidence.Any(item => item.SourceId == source.sourceInstanceId && priorityByEffect.ContainsKey(item.EffectId)) ? "partial" : "exact";
             return;
         }
-        if (candidates.Count == 0 || candidates.Any(frames => !frames.SequenceEqual(candidates[0]))) return;
-        source.useFrames = candidates[0];
+        var candidates = evidence.Where(item => item.SourceId == source.sourceInstanceId
+                && priorityByEffect.ContainsKey(item.EffectId) && !string.IsNullOrEmpty(item.ContextId))
+            .GroupBy(item => item.EffectId, StringComparer.Ordinal)
+            .Select(group => (
+                Rank: priorityByEffect[group.Key],
+                Frames: group.GroupBy(item => item.ContextId, StringComparer.Ordinal)
+                    .Select(context => context.Min(item => item.Frame)).OrderBy(frame => frame).ToArray()))
+            .Where(candidate => candidate.Frames.Length == source.totalUses)
+            .ToList();
+        if (candidates.Count == 0) return;
+
+        // Every complete candidate within the same priority tier must agree frame-for-frame.
+        var tiers = new List<(int Rank, int[] Frames)>();
+        foreach (var tier in candidates.GroupBy(c => c.Rank).OrderByDescending(g => g.Key)) {
+            var first = tier.First().Frames;
+            if (tier.Any(c => !c.Frames.SequenceEqual(first))) return;
+            tiers.Add((tier.Key, first));
+        }
+
+        if (tiers.Count > 1) {
+            // Only known EEffectPriority tiers may differ by priority lag.
+            if (tiers.Any(t => t.Rank < 0)) return;
+            var earliest = tiers[0].Frames;
+            for (var tierIndex = 1; tierIndex < tiers.Count; tierIndex++) {
+                var prev = tiers[tierIndex - 1].Frames;
+                var curr = tiers[tierIndex].Frames;
+                for (var useIndex = 0; useIndex < source.totalUses; useIndex++) {
+                    if (curr[useIndex] < prev[useIndex] || curr[useIndex] - earliest[useIndex] > MaxPriorityLagFrames) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        source.useFrames = tiers[0].Frames;
         source.coverage = "exact";
     }
+
+    private static int PriorityRank(string? priority) => priority switch {
+        "Immediate" or "5" => 5,
+        "Highest" or "4" => 4,
+        "High" or "3" => 3,
+        "Medium" or "2" => 2,
+        "Low" or "1" => 1,
+        "Lowest" or "0" => 0,
+        _ => -1,
+    };
 
     // Attribute per-frame effect values (damage, shield, burn, poison, healing, regen) back to
     // each opening item and gate every series against authoritative CardStats totals.
