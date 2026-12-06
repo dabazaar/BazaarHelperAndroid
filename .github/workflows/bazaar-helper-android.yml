@@ -3,9 +3,7 @@ name: bazaar-helper-android
 on:
   workflow_dispatch:
   push:
-    branches: [master]
-    paths: ["bazaar-helper-android/**", ".github/workflows/bazaar-helper-android.yml"]
-    tags: ["bazaar-helper-v*"]
+    tags: ["bazaar-helper-v[0-9]*.[0-9]*.[0-9]*"]
 
 # Tag builds upload the APK to a release, so the token needs write access there.
 permissions:
@@ -106,6 +104,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^bazaar-helper-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not a formal semver release tag (bazaar-helper-vX.Y.Z)."
+            exit 1
+          fi
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || \
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "BazaarHelper $GITHUB_REF_NAME"
           gh release upload "$GITHUB_REF_NAME" build/BazaarHelper-*.apk build/build-manifest.json --clobber

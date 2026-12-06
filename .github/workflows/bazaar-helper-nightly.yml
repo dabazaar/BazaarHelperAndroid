@@ -1,0 +1,192 @@
+name: bazaar-helper-nightly
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if bazaar-helper-android/ has no new commits since the last nightly"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "bazaar-helper-nightly"
+      - "bazaar-helper-nightly-*"
+  schedule:
+    # 04:00 Beijing time (UTC+8)
+    - cron: "0 20 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bazaar-helper-nightly
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: bazaar-helper-android
+
+jobs:
+  check:
+    name: Check Android changes
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to build nightly
+        id: decide
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_INPUT: ${{ inputs.force }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=nightly tag push" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_INPUT" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=manual dispatch (force=true)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_BODY=$(gh release view bazaar-helper-nightly -R "$GITHUB_REPOSITORY" --json body --jq '.body' 2>/dev/null || true)
+          PREV_SHA=$(printf '%s\n' "$PREV_BODY" | sed -nE 's/^Commit: ([0-9a-f]{40})$/\1/p' | head -1)
+          if [ -z "$PREV_SHA" ] || ! git cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=no previous nightly commit found" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$PREV_SHA" = "$GITHUB_SHA" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "reason=HEAD unchanged since last nightly ($PREV_SHA)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$PREV_SHA" "$GITHUB_SHA" -- \
+            bazaar-helper-android \
+            .github/workflows/bazaar-helper-android.yml \
+            .github/workflows/bazaar-helper-nightly.yml)
+          if [ -n "$CHANGED" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Android files changed since $PREV_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no Android changes since $PREV_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+  apk:
+    name: Build signed nightly APK
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 ndk;27.0.12077973 cmake;3.22.1"
+      - name: Cache pinned foundation
+        uses: actions/cache@v4
+        with:
+          path: |
+            bazaar-helper-android/.local/nextbep
+            bazaar-helper-android/.local/foundation
+            bazaar-helper-android/.local/assets
+            bazaar-helper-android/.local/managed
+          key: bazaar-helper-foundation-${{ hashFiles('bazaar-helper-android/third-party/foundation.lock.json') }}
+      - name: Restore game interop
+        env:
+          INTEROP_URL: ${{ secrets.BAZAAR_HELPER_INTEROP_URL }}
+          INTEROP_TOKEN: ${{ secrets.BAZAAR_HELPER_INTEROP_TOKEN }}
+        run: |
+          if [ -z "$INTEROP_URL" ]; then
+            echo "::error::Missing secret BAZAAR_HELPER_INTEROP_URL (see bazaar-helper-android/README.md → CI 打包)"
+            exit 1
+          fi
+          curl -fsSL -H "Accept: application/octet-stream" \
+               ${INTEROP_TOKEN:+-H "Authorization: Bearer $INTEROP_TOKEN"} \
+               "$INTEROP_URL" -o /tmp/game-interop.zip
+          mkdir -p .local/game-interop
+          unzip -q /tmp/game-interop.zip -d /tmp/interop
+          if [ -f /tmp/interop/BazaarGameShared.dll ]; then
+            cp -R /tmp/interop/. .local/game-interop/
+          else
+            cp -R /tmp/interop/game-interop/. .local/game-interop/
+          fi
+          test -f .local/game-interop/BazaarGameShared.dll
+      - name: Restore release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BAZAAR_HELPER_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Missing secret BAZAAR_HELPER_KEYSTORE_BASE64 (see bazaar-helper-android/README.md → CI 打包)"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
+      - name: Build and sign
+        env:
+          ANDROID_KEYSTORE: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.BAZAAR_HELPER_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.BAZAAR_HELPER_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.BAZAAR_HELPER_KEY_ALIAS }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "::error::Missing BAZAAR_HELPER_KEYSTORE_PASSWORD"; exit 1; }
+          python3 tools/build.py --interop .local/game-interop
+      - name: Verify signature and scope
+        run: |
+          apk=$(ls build/BazaarHelper-*.apk | head -1)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          python3 tools/check-apk.py "$apk"
+          cp "$apk" build/BazaarHelper-nightly.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazaarhelper-nightly-apk
+          path: |
+            bazaar-helper-android/build/BazaarHelper-nightly.apk
+            bazaar-helper-android/build/build-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+      # Nightly rolling pre-release only: never marked Latest, never published to website or update API.
+      - name: Publish rolling bazaar-helper-nightly pre-release
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILT_AT="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          APP_VER="$(sed -nE 's/.*android:versionName="([^"]+)".*/\1/p' bazaar-helper-android/app/src/main/AndroidManifest.xml | head -1)"
+          NOTES=$(printf 'Android 自动构建测试包（Nightly Build），**仅供内部测试，不发布官网，不触发更新检查接口**。\n\nCommit: %s\nShort: %s\nAppVersion: %s\nBuiltAt: %s\nRun: https://github.com/%s/actions/runs/%s' \
+            "$GITHUB_SHA" "$SHORT_SHA" "$APP_VER" "$BUILT_AT" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          git tag -f bazaar-helper-nightly "$GITHUB_SHA"
+          git push origin refs/tags/bazaar-helper-nightly --force
+          if gh release view bazaar-helper-nightly -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit bazaar-helper-nightly -R "$GITHUB_REPOSITORY" \
+              --title "BazaarHelper Nightly (${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+          else
+            gh release create bazaar-helper-nightly -R "$GITHUB_REPOSITORY" \
+              --title "BazaarHelper Nightly (${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+          fi
+          gh release upload bazaar-helper-nightly \
+            bazaar-helper-android/build/BazaarHelper-nightly.apk \
+            bazaar-helper-android/build/build-manifest.json \
+            -R "$GITHUB_REPOSITORY" --clobber
