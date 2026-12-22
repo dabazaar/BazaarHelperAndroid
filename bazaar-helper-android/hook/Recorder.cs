@@ -114,13 +114,16 @@ internal static class Recorder
         Log.LogWarning("Recorder degraded: " + e.GetType().Name + " " + e.Message);
         NativeBridge.Status("采集出现兼容性问题，请保留日志");
     }
-    internal static void Observe(INetMessage message)
+    internal static void Observe(INetMessage message, bool expandAggregate = true)
     {
         var aggregate = message.TryCast<NetMessageAggregate>();
         if (aggregate != null)
         {
-            for (int i = 0; i < aggregate.Messages.Count; i++)
-                Observe(aggregate.Messages[i]);
+            if (expandAggregate)
+            {
+                for (int i = 0; i < aggregate.Messages.Count; i++)
+                    Observe(aggregate.Messages[i], true);
+            }
             return;
         }
         var initialized = message.TryCast<NetMessageRunInitialized>();
